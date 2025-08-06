@@ -6,7 +6,7 @@
 #include "tusb.h"
 
 #include "pico/bootrom.h"
-#include "pico/stdio_usb/reset_interface.h"
+#include "pico/usb_reset_interface.h"
 
 #if !defined(LIB_TINYUSB_HOST)
 
