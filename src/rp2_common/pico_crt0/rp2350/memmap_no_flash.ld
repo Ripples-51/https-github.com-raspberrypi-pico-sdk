@@ -26,6 +26,7 @@ MEMORY
     RAM(rwx) : ORIGIN =  0x20000000, LENGTH = 512k
     SCRATCH_X(rwx) : ORIGIN = 0x20080000, LENGTH = 4k
     SCRATCH_Y(rwx) : ORIGIN = 0x20081000, LENGTH = 4k
+
 }
 
 ENTRY(_entry_point)
@@ -103,6 +104,8 @@ SECTIONS
     } > RAM
     __binary_info_end = .;
     . = ALIGN(4);
+
+
 
     .data : {
         __data_start__ = .;

@@ -5,6 +5,83 @@ if (NOT TARGET pico_standard_link)
         target_link_libraries(pico_standard_link INTERFACE boot_stage2_headers)
     endif()
 
+    # pico_read_addressmap_value(VARS ...)
+    # \brief_nodesc\ Read the addressmap.h file and set the values as properties on pico_standard_link
+    #
+    # This function is used to read the addressmap.h file and set the values as properties on pico_standard_link,
+    # for fetching later using pico_get_addressmap_value.
+    #
+    # \param\ VARS The variables to read the values of
+    function(pico_read_addressmap_value)
+        if (TARGET hardware_regs_headers)
+            # parse addressmap.h for values, and set them as properties on pico_standard_link
+            get_target_property(hardware_regs_headers_source_dir hardware_regs_headers SOURCE_DIR)
+            if (NOT EXISTS ${hardware_regs_headers_source_dir}/include/hardware/regs/addressmap.h)
+                message(STATUS "addressmap.h not found in ${hardware_regs_headers_source_dir}/include/hardware/regs/")
+            else()
+                file(READ ${hardware_regs_headers_source_dir}/include/hardware/regs/addressmap.h hardware_regs_addressmap_h)
+                foreach (VAR ${ARGV})
+                    string(REGEX MATCH "#define ${VAR} _u\\(([^)]*)\\)" TMP_VAR "${hardware_regs_addressmap_h}")
+                    if (${CMAKE_MATCH_1})
+                        set_target_properties(pico_standard_link PROPERTIES ${VAR} ${CMAKE_MATCH_1})
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endfunction()
+
+    # Read all the standard variables from the addressmap.h file
+    pico_read_addressmap_value(
+        XIP_SRAM_BASE XIP_SRAM_END
+        SRAM_BASE SRAM_STRIPED_END
+        SRAM4_BASE SRAM5_BASE
+        SRAM_SCRATCH_X_BASE SRAM_SCRATCH_Y_BASE
+        SRAM_END
+    )
+
+    # pico_get_addressmap_value(VAR [FALLBACK_VAR <VAR>])
+    # \brief\ Get the value of a variable from the addressmap.h file
+    #
+    # Use pico_read_addressmap_value to read all the values you need from the addressmap.h 
+    # file before using this function, for best performance.
+    #
+    # This function will use the fallback variable if the first variable is not found.
+    #
+    # If neither are found, it will call pico_read_addressmap_value to read the values
+    # from the addressmap.h file, and throw an error if the values are still not found.
+    #
+    # \param\ VAR The variable to get the value of
+    # \param\ FALLBACK_VAR The variable to use if VAR is not found
+    function(pico_get_addressmap_value VAR)
+        set(zeroValueArgs NO_RECURSE)
+        set(oneValueArgs FALLBACK_VAR)
+        cmake_parse_arguments(PARSE_ARGV 0 args
+            "${zeroValueArgs}" "${oneValueArgs}" ""
+        )
+
+        get_target_property(TMP_VAR pico_standard_link ${VAR})
+        if (TMP_VAR)
+            set(${VAR} ${TMP_VAR} PARENT_SCOPE)
+            return()
+        elseif (args_FALLBACK_VAR)
+            get_target_property(TMP_VAR pico_standard_link ${args_FALLBACK_VAR})
+            if (TMP_VAR)
+                set(${VAR} ${TMP_VAR} PARENT_SCOPE)
+                return()
+            endif()
+        endif()
+
+        # Attempt to read the value from the addressmap.h file
+        if (NOT args_NO_RECURSE)
+            pico_read_addressmap_value(${VAR} ${args_FALLBACK_VAR})
+            pico_get_addressmap_value(${VAR} NO_RECURSE FALLBACK_VAR ${args_FALLBACK_VAR})
+            set(${VAR} ${${VAR}} PARENT_SCOPE)
+            return()
+        else()
+            message(FATAL_ERROR "Variable ${VAR} and fallback ${args_FALLBACK_VAR} not found in addressmap.h")
+        endif()
+    endfunction()
+
     # pico_add_link_depend(TARGET dependency)
     # \brief\ Add a link time dependency to the target
     #
@@ -75,7 +152,169 @@ if (NOT TARGET pico_standard_link)
     #
     # \param\ TYPE The binary type to set
     function(pico_set_binary_type TARGET TYPE)
+        # catch special cases
+        if (TYPE STREQUAL "xip_sram")
+            pico_get_addressmap_value(XIP_SRAM_BASE)
+            pico_get_addressmap_value(XIP_SRAM_END)
+            target_compile_definitions(${TARGET} PRIVATE PICO_USE_XIP_CACHE_AS_RAM=1)
+            set(TYPE "sram")
+            if (PICO_RP2040)
+                # Use copy_flash_sram, as RP2040 bootrom cannot directly access XIP SRAM
+                set(TYPE "copy_flash_sram")
+            elseif (PICO_RP2350)
+                # Exclusives only work in main SRAM on RP2350, so cannot use software spin locks
+                target_compile_definitions(${TARGET} PRIVATE PICO_USE_XIP_CACHE_AS_RAM=1 PICO_USE_SW_SPIN_LOCKS=0)
+            endif()
+            pico_set_modified_binary_type(${TARGET} ${TYPE} RAM ${XIP_SRAM_BASE} ${XIP_SRAM_END}-${XIP_SRAM_BASE}-4k SCRATCH_X ${XIP_SRAM_END}-4k 2k SCRATCH_Y ${XIP_SRAM_END}-2k 2k)
+            return()
+        elseif (TYPE STREQUAL "no_flash_using_xip_ram" OR TYPE STREQUAL "copy_to_ram_using_xip_ram")
+            function(pico_internal_add_xip_text_section STORE_AT)
+                set(ADDITIONAL_PRE_DATA "set(ADDITIONAL_PRE_DATA \"
+                .xip_text : {
+                    __xip_ram_text_start__ = .;
+                    . = ALIGN(4);
+                    *(.time_critical.text*)
+                    . = ALIGN(4);
+                    __xip_ram_text_end__ = .;
+                } > XIP_RAM ${STORE_AT}
+                __xip_ram_text_source__ = LOADADDR(.xip_text);\")" PARENT_SCOPE)
+
+                pico_get_addressmap_value(XIP_SRAM_BASE)
+                pico_get_addressmap_value(XIP_SRAM_END)
+                set(ADDITIONAL_MEMORY "set(ADDITIONAL_MEMORY \"    XIP_RAM(rwx) : ORIGIN = ${XIP_SRAM_BASE}, LENGTH = ${XIP_SRAM_END} - ${XIP_SRAM_BASE}\")" PARENT_SCOPE)
+            endfunction()
+            function(pico_internal_add_xip_text_section_no_flash)
+                pico_internal_add_xip_text_section("")
+                set(ADDITIONAL_PRE_DATA ${ADDITIONAL_PRE_DATA} PARENT_SCOPE)
+                set(ADDITIONAL_MEMORY ${ADDITIONAL_MEMORY} PARENT_SCOPE)
+            endfunction()
+            function(pico_internal_add_xip_text_section_copy_to_ram)
+                pico_internal_add_xip_text_section("AT> FLASH")
+                set(ADDITIONAL_PRE_DATA ${ADDITIONAL_PRE_DATA} PARENT_SCOPE)
+                set(ADDITIONAL_MEMORY ${ADDITIONAL_MEMORY} PARENT_SCOPE)
+            endfunction()
+            target_compile_definitions(${TARGET} PRIVATE PICO_DATA_COPY_EXTRA_SECTIONS_FILE="data_cpy_xip_text.S" PICO_USE_XIP_CACHE_AS_RAM=1)
+            file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/data_cpy_xip_text.S CONTENT "
+.word __xip_ram_text_source__
+.word __xip_ram_text_start__
+.word __xip_ram_text_end__
+" @ONLY)
+            target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+            if (TYPE STREQUAL "no_flash_using_xip_ram")
+                pico_set_modified_binary_type(${TARGET} sram EXTRAS pico_internal_add_xip_text_section_no_flash)
+            elseif (TYPE STREQUAL "copy_to_ram_using_xip_ram")
+                pico_set_modified_binary_type(${TARGET} copy_flash_sram EXTRAS pico_internal_add_xip_text_section_copy_to_ram)
+            endif()
+            return()
+        endif()
         set_target_properties(${TARGET} PROPERTIES PICO_TARGET_BINARY_TYPE ${TYPE})
+    endfunction()
+
+    # pico_set_modified_binary_type(TARGET TYPE [RAM <RAM_ORIGIN> <RAM_LENGTH>] [SCRATCH_X <SCRATCH_X_ORIGIN> <SCRATCH_X_LENGTH>] [SCRATCH_Y <SCRATCH_Y_ORIGIN> <SCRATCH_Y_LENGTH>] [EXTRAS <EXTRA_FN>])
+    # \brief\ Set the binary type for the target with modified regions
+    #
+    # \param\ TYPE The type of binary to use (flash, sram, or copy_flash_sram)
+    # \param\ RAM_ORIGIN The origin of the RAM section
+    # \param\ RAM_LENGTH The length of the RAM section
+    # \param\ SCRATCH_X_ORIGIN The origin of the SCRATCH_X section
+    # \param\ SCRATCH_X_LENGTH The length of the SCRATCH_X section
+    # \param\ SCRATCH_Y_ORIGIN The origin of the SCRATCH_Y section
+    # \param\ SCRATCH_Y_LENGTH The length of the SCRATCH_Y section
+    # \param\ EXTRAS A CMake function to call to set additional variables - requires CMake 3.18.0 or later
+    function(pico_set_modified_binary_type TARGET TYPE)
+        set(oneValueArgs EXTRAS)
+        set(multiValueArgs RAM SCRATCH_X SCRATCH_Y)
+        cmake_parse_arguments(PARSE_ARGV 0 args
+            "" "${oneValueArgs}" "${multiValueArgs}"
+        )
+
+        if (NOT (TYPE STREQUAL "sram" OR TYPE STREQUAL "flash" OR TYPE STREQUAL "copy_flash_sram"))
+            message(FATAL_ERROR "Invalid binary type for pico_set_modified_binary_type: ${TYPE}")
+        endif()
+
+        # Default RAM, SCRATCH_X and SCRATCH_Y regions
+        pico_get_addressmap_value(SRAM_BASE)
+        pico_get_addressmap_value(SRAM_STRIPED_END)
+        pico_get_addressmap_value(SRAM_SCRATCH_X_BASE FALLBACK_VAR SRAM4_BASE)  # fallback for RP2040
+        pico_get_addressmap_value(SRAM_SCRATCH_Y_BASE FALLBACK_VAR SRAM5_BASE)  # fallback for RP2040
+        pico_get_addressmap_value(SRAM_END)
+
+        # Convert sizes to kibibytes - not necessary, but makes the scripts easier to read
+        set(PICO_DEFAULT_RAM_ORIGIN ${SRAM_BASE})
+        math(EXPR PICO_DEFAULT_RAM_LENGTH "(${SRAM_STRIPED_END}-${SRAM_BASE})/1024")
+        set(PICO_DEFAULT_RAM_LENGTH "${PICO_DEFAULT_RAM_LENGTH}k")
+        set(PICO_DEFAULT_SCRATCH_X_ORIGIN ${SRAM_SCRATCH_X_BASE})
+        math(EXPR PICO_DEFAULT_SCRATCH_X_LENGTH "(${SRAM_SCRATCH_Y_BASE}-${SRAM_SCRATCH_X_BASE})/1024")
+        set(PICO_DEFAULT_SCRATCH_X_LENGTH "${PICO_DEFAULT_SCRATCH_X_LENGTH}k")
+        set(PICO_DEFAULT_SCRATCH_Y_ORIGIN ${SRAM_SCRATCH_Y_BASE})
+        math(EXPR PICO_DEFAULT_SCRATCH_Y_LENGTH "(${SRAM_END}-${SRAM_SCRATCH_Y_BASE})/1024")
+        set(PICO_DEFAULT_SCRATCH_Y_LENGTH "${PICO_DEFAULT_SCRATCH_Y_LENGTH}k")
+
+        # Scripts that will be created by this function
+        set(LINKER_CMAKE_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/memmap_${TARGET}.cmake")
+        set(LINKER_LD_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/memmap_${TARGET}.ld")
+
+        # Configure memmap_${TARGET}.cmake script file to create memmap_${TARGET}.ld
+        if (args_RAM)
+            list(POP_FRONT args_RAM ORIGIN LENGTH)
+            set(RAM "set(RAM_ORIGIN ${ORIGIN})\nset(RAM_LENGTH ${LENGTH})\n")
+        elseif (PICO_DEFAULT_RAM_ORIGIN)
+            set(RAM "set(RAM_ORIGIN ${PICO_DEFAULT_RAM_ORIGIN})\nset(RAM_LENGTH ${PICO_DEFAULT_RAM_LENGTH})\n")
+        else()
+            message(FATAL_ERROR "Unknown default RAM region for ${PICO_PLATFORM}")
+        endif()
+        if (args_SCRATCH_X)
+            list(POP_FRONT args_SCRATCH_X ORIGIN LENGTH)
+            set(SCRATCH_X "set(SCRATCH_X_ORIGIN ${ORIGIN})\nset(SCRATCH_X_LENGTH ${LENGTH})\n")
+        elseif(PICO_DEFAULT_SCRATCH_X_ORIGIN)
+            set(SCRATCH_X "set(SCRATCH_X_ORIGIN ${PICO_DEFAULT_SCRATCH_X_ORIGIN})\nset(SCRATCH_X_LENGTH ${PICO_DEFAULT_SCRATCH_X_LENGTH})\n")
+        else()
+            message(FATAL_ERROR "Unknown default SCRATCH_X region for ${PICO_PLATFORM}")
+        endif()
+        if (args_SCRATCH_Y)
+            list(POP_FRONT args_SCRATCH_Y ORIGIN LENGTH)
+            set(SCRATCH_Y "set(SCRATCH_Y_ORIGIN ${ORIGIN})\nset(SCRATCH_Y_LENGTH ${LENGTH})\n")
+        elseif(PICO_DEFAULT_SCRATCH_Y_ORIGIN)
+            set(SCRATCH_Y "set(SCRATCH_Y_ORIGIN ${PICO_DEFAULT_SCRATCH_Y_ORIGIN})\nset(SCRATCH_Y_LENGTH ${PICO_DEFAULT_SCRATCH_Y_LENGTH})\n")
+        else()
+            message(FATAL_ERROR "Unknown default SCRATCH_Y region for ${PICO_PLATFORM}")
+        endif()
+
+        if (args_EXTRAS)
+            if (${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.18.0")
+                cmake_language(CALL ${args_EXTRAS})
+            else()
+                message(FATAL_ERROR "EXTRAS argument requires CMake 3.18.0 or later")
+            endif()
+        endif()
+
+        if (${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.17.0")
+            # CMAKE_CURRENT_FUNCTION_LIST_DIR added in 3.17.0
+            configure_file(${CMAKE_CURRENT_FUNCTION_LIST_DIR}/memmap_script.template.cmake ${LINKER_CMAKE_SCRIPT} @ONLY)
+        else()
+            configure_file(${PICO_SDK_PATH}src/rp2_common/pico_standard_link/memmap_script.template.cmake ${LINKER_CMAKE_SCRIPT} @ONLY)
+        endif()
+
+        # Add command to run this script whenever it changes
+        add_custom_command(OUTPUT ${LINKER_LD_SCRIPT}
+            COMMAND ${CMAKE_COMMAND}
+                -DPICO_LINKER_SCRIPT_PATH:PATH=${PICO_LINKER_SCRIPT_PATH}
+                -Doutput_file:FILEPATH=${LINKER_LD_SCRIPT}
+                -P "${LINKER_CMAKE_SCRIPT}"
+            DEPENDS ${LINKER_CMAKE_SCRIPT} ${PICO_LINKER_SCRIPT_PATH}/memmap_${TYPE}.template.ld)
+        add_custom_target(memmap_${TARGET}_ld DEPENDS ${LINKER_LD_SCRIPT})
+        add_dependencies(${TARGET} memmap_${TARGET}_ld)
+
+        pico_set_linker_script(${TARGET} ${CMAKE_CURRENT_BINARY_DIR}/memmap_${TARGET}.ld)
+
+        # Set PICO_TARGET_BINARY_TYPE for additional configuration
+        if (TYPE STREQUAL "sram")
+            set_target_properties(${TARGET} PROPERTIES PICO_TARGET_BINARY_TYPE no_flash)
+        elseif (TYPE STREQUAL "copy_flash_sram")
+            set_target_properties(${TARGET} PROPERTIES PICO_TARGET_BINARY_TYPE copy_to_ram)
+        else()
+            set_target_properties(${TARGET} PROPERTIES PICO_TARGET_BINARY_TYPE default)
+        endif()
     endfunction()
 
     # slightly messy as we support both the preferred PICO_DEFAULT_BINARY_TYPE and the individual variables

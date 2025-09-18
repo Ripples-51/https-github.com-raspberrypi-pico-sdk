@@ -26,6 +26,7 @@ MEMORY
     RAM(rwx) : ORIGIN =  0x20000000, LENGTH = 256k
     SCRATCH_X(rwx) : ORIGIN = 0x20040000, LENGTH = 4k
     SCRATCH_Y(rwx) : ORIGIN = 0x20041000, LENGTH = 4k
+
 }
 
 ENTRY(_entry_point)
@@ -50,7 +51,6 @@ SECTIONS
         __embedded_block_end = .;
         . = ALIGN(256);
         KEEP (*(.vectors))
-        *(.time_critical*)
         *(.text*)
         . = ALIGN(4);
         *(.init)
@@ -102,9 +102,14 @@ SECTIONS
     __binary_info_end = .;
     . = ALIGN(4);
 
+
+
     .data : {
         __data_start__ = .;
         *(vtable)
+
+        *(.time_critical*)
+
         *(.data*)
 
         . = ALIGN(4);
